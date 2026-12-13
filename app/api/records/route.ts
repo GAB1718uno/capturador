@@ -3,6 +3,7 @@ import { db, ensureDbInitialized } from "@/lib/db";
 import { stones, records, photos } from "@/lib/db/schema";
 import { PersonExtraction } from "@/lib/processing/types";
 import { inArray } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import fs from "fs/promises";
 import path from "path";
 import crypto from "crypto";
@@ -104,6 +105,8 @@ export async function POST(req: NextRequest) {
     let sharedEpitaph: string | null = null;
     let rawInscription: string | null = null;
     let uncertainties: string[] = [];
+    let clientId: string | null = null;
+    let remoteSepulturaId: number | null = null;
     let people: PersonWithPhotoAssignment[] = [];
     let primaryFile: Blob | null = null;
     const portraitFiles: Blob[] = [];
@@ -112,6 +115,11 @@ export async function POST(req: NextRequest) {
       const formData = await req.formData();
       street = (formData.get("street") as string) || null;
       streetNumber = (formData.get("streetNumber") as string) || null;
+      clientId = (formData.get("clientId") as string) || null;
+      const sepulturaIdRaw = formData.get("sepulturaId");
+      if (typeof sepulturaIdRaw === "string" && sepulturaIdRaw.trim()) {
+        remoteSepulturaId = Number(sepulturaIdRaw);
+      }
       sharedEpitaph = (formData.get("sharedEpitaph") as string) || null;
       rawInscription = (formData.get("rawInscription") as string) || null;
 
@@ -152,6 +160,9 @@ export async function POST(req: NextRequest) {
       const body = await req.json();
       street = body.street ?? null;
       streetNumber = body.streetNumber ?? null;
+      clientId = body.clientId ?? null;
+      remoteSepulturaId =
+        body.sepulturaId == null ? null : Number(body.sepulturaId);
       sharedEpitaph = body.sharedEpitaph ?? null;
       rawInscription = body.rawInscription ?? null;
       uncertainties = Array.isArray(body.uncertainties) ? body.uncertainties : [];
@@ -177,10 +188,59 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    if (
+      (clientId !== null &&
+        (typeof clientId !== "string" ||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(clientId))) ||
+      (remoteSepulturaId !== null &&
+        (!Number.isSafeInteger(remoteSepulturaId) || remoteSepulturaId <= 0))
+    ) {
+      return NextResponse.json(
+        { error: "El identificador de captura o sepultura no es válido." },
+        { status: 400 }
+      );
+    }
+
+    if (clientId) {
+      const [existingStone] = await db
+        .select()
+        .from(stones)
+        .where(eq(stones.clientId, clientId));
+      if (existingStone) {
+        const existingRecords = await db
+          .select()
+          .from(records)
+          .where(eq(records.stoneId, existingStone.id))
+          .orderBy(records.orderIndex);
+        const existingPhotos = await db
+          .select()
+          .from(photos)
+          .where(eq(photos.stoneId, existingStone.id))
+          .orderBy(photos.id);
+        return NextResponse.json(
+          {
+            success: true,
+            duplicate: true,
+            stone: existingStone,
+            records: existingRecords,
+            photos: existingPhotos.map((photo) => ({
+              id: photo.id,
+              type: photo.type,
+              url: `/api/photos/${photo.id}`,
+            })),
+          },
+          { status: 200 }
+        );
+      }
+    }
+
     // 1. Guardar la lápida (stone)
     const [insertedStone] = await db
       .insert(stones)
       .values({
+        clientId,
+        remoteSepulturaId,
+        syncStatus: remoteSepulturaId ? "pending" : "not_required",
         street: street ? street.trim() : null,
         streetNumber: streetNumber ? streetNumber.trim() : null,
         sharedEpitaph: sharedEpitaph ? sharedEpitaph.trim() : null,

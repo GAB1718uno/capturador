@@ -1,4 +1,4 @@
-import { sqliteTable, text, integer } from "drizzle-orm/sqlite-core";
+import { sqliteTable, text, integer, uniqueIndex } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
 
 /**
@@ -7,6 +7,11 @@ import { sql } from "drizzle-orm";
  */
 export const stones = sqliteTable("stones", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  clientId: text("client_id"),
+  remoteSepulturaId: integer("remote_sepultura_id"),
+  syncStatus: text("sync_status").notNull().default("not_required"),
+  remoteCaptureId: integer("remote_capture_id"),
+  lastSyncError: text("last_sync_error"),
   street: text("street"), // Calle escrita por la persona en la sesión
   streetNumber: text("street_number"), // Número escrito por la persona en la sesión
   sharedEpitaph: text("shared_epitaph"), // Verso o dedicatoria común a toda la piedra
@@ -15,7 +20,7 @@ export const stones = sqliteTable("stones", {
   createdAt: integer("created_at", { mode: "timestamp" })
     .notNull()
     .default(sql`(unixepoch())`), // Fecha de alta
-});
+}, (table) => [uniqueIndex("stones_client_id_unique").on(table.clientId)]);
 
 /**
  * Tabla photos: fotos asociadas a la lápida o al fallecido.

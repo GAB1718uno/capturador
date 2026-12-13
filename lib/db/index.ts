@@ -34,6 +34,11 @@ export async function ensureDbInitialized() {
   await client.execute(`
     CREATE TABLE IF NOT EXISTS stones (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      client_id TEXT UNIQUE,
+      remote_sepultura_id INTEGER,
+      sync_status TEXT NOT NULL DEFAULT 'not_required',
+      remote_capture_id INTEGER,
+      last_sync_error TEXT,
       street TEXT,
       street_number TEXT,
       shared_epitaph TEXT,
@@ -42,6 +47,26 @@ export async function ensureDbInitialized() {
       created_at INTEGER NOT NULL DEFAULT (unixepoch())
     );
   `);
+
+  const stoneColumns = await client.execute("PRAGMA table_info(stones)");
+  const existingStoneColumns = new Set(
+    stoneColumns.rows.map((row) => String(row.name))
+  );
+  const stoneMigrations = [
+    ["client_id", "TEXT"],
+    ["remote_sepultura_id", "INTEGER"],
+    ["sync_status", "TEXT NOT NULL DEFAULT 'not_required'"],
+    ["remote_capture_id", "INTEGER"],
+    ["last_sync_error", "TEXT"],
+  ] as const;
+  for (const [column, definition] of stoneMigrations) {
+    if (!existingStoneColumns.has(column)) {
+      await client.execute(`ALTER TABLE stones ADD COLUMN ${column} ${definition}`);
+    }
+  }
+  await client.execute(
+    "CREATE UNIQUE INDEX IF NOT EXISTS stones_client_id_unique ON stones(client_id)"
+  );
 
   await client.execute(`
     CREATE TABLE IF NOT EXISTS photos (

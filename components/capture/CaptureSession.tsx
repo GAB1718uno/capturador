@@ -1,12 +1,13 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { CameraView, CapturedImage } from "./CameraView";
 import { ImageCropEditor } from "./ImageCropEditor";
 import { ExtractionReview } from "./ExtractionReview";
 import { GravestoneExtraction, PersonExtraction } from "@/lib/processing/types";
 import { PersonWithPhotoAssignment } from "@/app/api/records/route";
+import { syncPendingCapture } from "@/lib/regnuevo-sync";
 
 type SessionState =
   | "CAPTURING_PRIMARY"
@@ -16,15 +17,40 @@ type SessionState =
   | "REVIEW_EXTRACTION"
   | "SUCCESS";
 
-export function CaptureSession() {
+interface CaptureSessionProps {
+  sepulturaId: string | null;
+  initialStreet: string;
+  initialStreetNumber: string;
+}
+
+type SaveResult =
+  | { destination: "local"; stoneId: number; recordsCount: number; firstRecordId: number }
+  | {
+      destination: "regnuevo";
+      sepulturaId: number;
+      captureId: number;
+      recordsCount: number;
+    }
+  | {
+      destination: "queued";
+      stoneId: number;
+      sepulturaId: number;
+      recordsCount: number;
+    };
+
+export function CaptureSession({
+  sepulturaId,
+  initialStreet,
+  initialStreetNumber,
+}: CaptureSessionProps) {
   const [state, setState] = useState<SessionState>("CAPTURING_PRIMARY");
   const [cropTarget, setCropTarget] = useState<
     { type: "primary" } | { type: "portrait"; index: number } | null
   >(null);
 
   // Ubicación de la sepultura (pertenece a la piedra)
-  const [street, setStreet] = useState("");
-  const [streetNumber, setStreetNumber] = useState("");
+  const [street, setStreet] = useState(initialStreet);
+  const [streetNumber, setStreetNumber] = useState(initialStreetNumber);
 
   // Fotos de la sesión:
   // - primaryPhoto: foto general de la sepultura
@@ -38,11 +64,70 @@ export function CaptureSession() {
   // Estados de carga y error
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
-  const [savedResult, setSavedResult] = useState<{
-    stoneId: number;
-    recordsCount: number;
-    firstRecordId: number;
-  } | null>(null);
+  const [savedResult, setSavedResult] = useState<SaveResult | null>(null);
+  const clientCaptureId = useRef<string | null>(null);
+  const [isRetryingSync, setIsRetryingSync] = useState(false);
+
+  const retryPendingSync = useCallback(async (stoneId: number) => {
+    setIsRetryingSync(true);
+    try {
+      const result = await syncPendingCapture(stoneId);
+      setSavedResult((current) =>
+        current?.destination === "queued" && current.stoneId === stoneId
+          ? {
+              destination: "regnuevo",
+              sepulturaId: current.sepulturaId,
+              captureId: result.captureId,
+              recordsCount: result.recordsCount,
+            }
+          : current
+      );
+    } finally {
+      setIsRetryingSync(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!sepulturaId) return;
+    let active = true;
+
+    const retryQueuedCaptures = async () => {
+      try {
+        const response = await fetch("/api/sync");
+        if (!response.ok) return;
+        const data = (await response.json()) as {
+          pending?: Array<{ stoneId: number; sepulturaId: number | null }>;
+        };
+        for (const capture of data.pending ?? []) {
+          if (!active) continue;
+          try {
+            const result = await syncPendingCapture(capture.stoneId);
+            setSavedResult((current) =>
+              current?.destination === "queued" && current.stoneId === capture.stoneId
+                ? {
+                    destination: "regnuevo",
+                    sepulturaId: capture.sepulturaId!,
+                    captureId: result.captureId,
+                    recordsCount: result.recordsCount,
+                  }
+                : current
+            );
+          } catch (syncError) {
+            console.error("La captura sigue pendiente de sincronización:", syncError);
+          }
+        }
+      } catch (syncError) {
+        console.error("No se pudo consultar la cola de sincronización:", syncError);
+      }
+    };
+
+    void retryQueuedCaptures();
+    window.addEventListener("online", retryQueuedCaptures);
+    return () => {
+      active = false;
+      window.removeEventListener("online", retryQueuedCaptures);
+    };
+  }, [sepulturaId]);
 
   // Manejar cambio de ubicación desde CameraView o Review
   const handleLocationChange = (newStreet: string, newNumber: string) => {
@@ -128,7 +213,7 @@ export function CaptureSession() {
     }
   };
 
-  // Guardar ficha final verificada en SQLite mediante /api/records
+  // Guardar la revisión en regnuevo cuando la sesión procede del mapa.
   const handleSaveRecords = async (finalData: {
     street: string;
     streetNumber: string;
@@ -146,6 +231,11 @@ export function CaptureSession() {
       const formData = new FormData();
       formData.append("street", finalData.street);
       formData.append("streetNumber", finalData.streetNumber);
+      if (sepulturaId) {
+        clientCaptureId.current ??= crypto.randomUUID();
+        formData.append("clientId", clientCaptureId.current);
+        formData.append("sepulturaId", sepulturaId);
+      }
       if (finalData.sharedEpitaph) {
         formData.append("sharedEpitaph", finalData.sharedEpitaph);
       }
@@ -167,18 +257,43 @@ export function CaptureSession() {
         method: "POST",
         body: formData,
       });
-
       const data = await res.json();
-
       if (!res.ok) {
-        throw new Error(data.error || "Error al guardar las fichas en la base de datos.");
+        throw new Error(data.error || "Error al guardar las fichas en la base de datos local.");
       }
 
-      setSavedResult({
-        stoneId: data.stone.id,
-        recordsCount: data.records.length,
-        firstRecordId: data.records[0]?.id,
-      });
+      const localStoneId = Number(data.stone?.id);
+      const recordsCount = Array.isArray(data.records) ? data.records.length : 0;
+      if (!Number.isSafeInteger(localStoneId) || localStoneId <= 0 || recordsCount === 0) {
+        throw new Error("La base local devolvió una confirmación de guardado no válida.");
+      }
+
+      if (sepulturaId) {
+        setSavedResult({
+          destination: "queued",
+          stoneId: localStoneId,
+          sepulturaId: Number(sepulturaId),
+          recordsCount,
+        });
+        try {
+          const syncResult = await syncPendingCapture(localStoneId);
+          setSavedResult({
+            destination: "regnuevo",
+            sepulturaId: Number(sepulturaId),
+            captureId: syncResult.captureId,
+            recordsCount: syncResult.recordsCount,
+          });
+        } catch (syncError) {
+          console.warn("La captura quedó en la cola local:", syncError);
+        }
+      } else {
+        setSavedResult({
+          destination: "local",
+          stoneId: localStoneId,
+          recordsCount,
+          firstRecordId: data.records[0]?.id,
+        });
+      }
       setState("SUCCESS");
     } catch (err: unknown) {
       console.error("Error al guardar en el registro:", err);
@@ -199,6 +314,7 @@ export function CaptureSession() {
     setExtraction(null);
     setErrorMessage(null);
     setSavedResult(null);
+    clientCaptureId.current = null;
     setState("CAPTURING_PRIMARY");
   };
 
@@ -473,24 +589,62 @@ export function CaptureSession() {
             Lápida registrada con éxito
           </h2>
           <p className="text-xs text-slate-600 mt-1">
-            Se han guardado {savedResult.recordsCount} ficha(s) en la base de datos local y las fotos en disco.
+            {savedResult.destination === "regnuevo"
+              ? `Se han sincronizado ${savedResult.recordsCount} ficha(s), la información de la sepultura y sus fotos con el registro central.`
+              : savedResult.destination === "queued"
+                ? `La captura y sus fotos están guardadas en SQLite y pendientes de sincronización con regnuevo.`
+                : `Se han guardado ${savedResult.recordsCount} ficha(s) en la base de datos local y las fotos en disco.`}
           </p>
         </div>
+        {errorMessage && (
+          <p role="alert" className="text-sm text-red-700">
+            {errorMessage}
+          </p>
+        )}
 
         <div className="flex flex-col gap-3 pt-2">
-          <Link
-            href="/"
-            className="w-full rounded-xl bg-slate-900 py-3 text-sm font-semibold text-white shadow-sm hover:bg-slate-800 transition text-center"
-          >
-            Ver listado de fichas
-          </Link>
-          <button
-            type="button"
-            onClick={resetSession}
-            className="w-full rounded-xl border border-slate-300 py-3 text-sm font-semibold text-slate-700 hover:bg-slate-50 transition"
-          >
-            Registrar otra lápida
-          </button>
+          {savedResult.destination === "regnuevo" ? (
+            <button
+              type="button"
+              onClick={() => window.history.back()}
+              className="w-full rounded-xl bg-slate-900 py-3 text-sm font-semibold text-white shadow-sm hover:bg-slate-800 transition text-center"
+            >
+              Volver al mapa
+            </button>
+          ) : savedResult.destination === "queued" ? (
+            <button
+              type="button"
+              disabled={isRetryingSync}
+              onClick={() => {
+                void retryPendingSync(savedResult.stoneId).catch((syncError: unknown) => {
+                  setErrorMessage(
+                    syncError instanceof Error
+                      ? syncError.message
+                      : "No se pudo sincronizar la captura."
+                  );
+                });
+              }}
+              className="w-full rounded-xl bg-amber-700 py-3 text-sm font-semibold text-white shadow-sm hover:bg-amber-800 disabled:opacity-50"
+            >
+              {isRetryingSync ? "Sincronizando..." : "Reintentar sincronización"}
+            </button>
+          ) : (
+            <Link
+              href="/"
+              className="w-full rounded-xl bg-slate-900 py-3 text-sm font-semibold text-white shadow-sm hover:bg-slate-800 transition text-center"
+            >
+              Ver listado de fichas
+            </Link>
+          )}
+          {savedResult.destination === "local" && (
+            <button
+              type="button"
+              onClick={resetSession}
+              className="w-full rounded-xl border border-slate-300 py-3 text-sm font-semibold text-slate-700 hover:bg-slate-50 transition"
+            >
+              Registrar otra lápida
+            </button>
+          )}
         </div>
       </div>
     );
